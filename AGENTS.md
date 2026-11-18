@@ -5,7 +5,11 @@ High-signal repository facts and commands to avoid common mistakes.
 ## Quick Commands
 - **Run tests:** `.\.venv\Scripts\pytest` or `pytest`
 - **Run local server:** `uvicorn vertex_proxy.app:app --host 127.0.0.1 --port 8000`
-- **Docker build:** `docker build -t vertex-adc-proxy .`
+- **Docker build:** `docker build -t vertex-adc-proxy-lab .`
+- **Run main API (Windows):** `uvicorn vertex_proxy.app:app --host 0.0.0.0 --port 10101`
+- **Image API:** `POST /v1/images/generations` (Gemini native generateContent adapter)
+- **Veo API:** `POST /v1/videos` and `GET /v1/videos/{operation_id}` (Veo uses us-central1)
+- **Model discovery:** `GET /v1/models` queries project Publisher Model Garden and returns supported chat/image/video models with `type`, `endpoint`, `location`, and request fields
 
 ## Environment Prerequisites
 The application fails to start if either of these is missing or invalid:

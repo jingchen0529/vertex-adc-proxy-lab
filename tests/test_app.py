@@ -448,36 +448,344 @@ def test_anthropic_gemini_headers_cleanup() -> None:
 
 
 
-def test_list_models_includes_gemini_and_claude_aliases() -> None:
+def test_list_models_discovers_project_chat_image_and_video_models() -> None:
     credentials = FakeCredentials()
     settings = Settings(
         project="sample-project",
         location="us-central1",
         models=("google/gemini-2.5-flash", "google/gemini-2.5-pro"),
     )
-    app = create_app(settings, credentials=credentials)
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/projects/sample-project/locations/us-central1/publishers/google/models")
+        assert request.headers["authorization"].startswith("Bearer adc-token-")
+        return httpx.Response(200, json={"publisherModels": [
+            {"name": "publishers/google/models/gemini-2.5-flash", "supportedActions": ["predict"]},
+            {"name": "publishers/google/models/gemini-nano-banana-2.1", "supportedActions": ["predict"]},
+            {"name": "publishers/google/models/veo-3.1-generate-001", "supportedActions": ["predict"]},
+            {"name": "publishers/google/models/gemini-embedding-001", "supportedActions": ["predict"]},
+            {"name": "publishers/google/models/gemini-4-carbon", "supportedActions": []},
+        ]})
 
+    app = create_app(settings, credentials=credentials, upstream_transport=httpx.MockTransport(handler))
     with TestClient(app) as client:
         res = client.get("/v1/models")
         assert res.status_code == 200
         data = res.json()["data"]
-        model_ids = [item["id"] for item in data]
-        assert "gemini-2.5-flash" in model_ids
-        assert "claude-2.5-flash" in model_ids
-        assert "gemini-2.5-pro" in model_ids
-        assert "claude-2.5-pro" in model_ids
+        discovered = {item["id"]: item for item in data}
+        assert set(discovered) == {"gemini-2.5-flash", "gemini-nano-banana-2.1", "veo-3.1-generate-001"}
+        assert discovered["gemini-2.5-flash"]["type"] == "chat"
+        assert discovered["gemini-nano-banana-2.1"]["type"] == "image"
+        assert discovered["veo-3.1-generate-001"]["type"] == "video"
+        assert discovered["gemini-nano-banana-2.1"]["endpoint"] == "/v1/images/generations"
+        assert discovered["veo-3.1-generate-001"]["endpoint"] == "/v1/videos"
+        assert "claude-2.5-flash" not in discovered
+        assert "gemini-embedding-001" not in discovered
+        assert "gemini-4-carbon" not in discovered
+        assert client.get("/v1/models/claude-2.5-flash").status_code == 404
+        assert client.get("/v1/models/unknown-model").status_code == 404
 
-        # Check display_name
-        claude_item = next(item for item in data if item["id"] == "claude-2.5-flash")
-        assert claude_item["display_name"] == "gemini-2.5-flash"
 
-        # Check single model endpoint
-        res2 = client.get("/v1/models/claude-2.5-flash")
-        assert res2.status_code == 200
-        assert res2.json()["display_name"] == "gemini-2.5-flash"
+def test_image_generation_adapts_gemini_inline_image_to_openai_shape() -> None:
+    import base64
+    import json
 
-        res3 = client.get("/v1/models/unknown-model")
-        assert res3.status_code == 404
+    credentials = FakeCredentials()
+    seen: list[httpx.Request] = []
+    image_bytes = b"png-image"
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{
+                    "content": {"parts": [
+                        {"text": "A blue bird"},
+                        {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(image_bytes).decode()}},
+                    ]}
+                }]
+            },
+        )
+
+    app = create_app(
+        Settings(project="sample-project", location="global", proxy_api_key="".join(["local", "-secret"])),
+        credentials=credentials,
+        upstream_transport=httpx.MockTransport(handler),
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/images/generations",
+            headers={"Authorization": "Bearer local-secret"},
+            json={"model": "gemini-nano-banana-2.1", "prompt": "A blue bird", "n": 1},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["data"] == [{
+        "b64_json": base64.b64encode(image_bytes).decode(),
+        "mime_type": "image/png",
+        "revised_prompt": "A blue bird",
+    }]
+    assert len(seen) == 1
+    assert seen[0].url.path.endswith(
+        "/projects/sample-project/locations/global/publishers/google/models/gemini-nano-banana-2.1:generateContent"
+    )
+    payload = json.loads(seen[0].content)
+    assert payload["contents"][0]["parts"][0]["text"] == "A blue bird"
+    assert payload["generationConfig"]["responseModalities"] == ["TEXT", "IMAGE"]
+
+
+def test_image_generation_rejects_unknown_model_without_upstream_call() -> None:
+    credentials = FakeCredentials()
+    seen: list[httpx.Request] = []
+    app = create_app(
+        Settings(project="sample-project", location="global", proxy_api_key="".join(["local", "-secret"])),
+        credentials=credentials,
+        upstream_transport=httpx.MockTransport(lambda request: seen.append(request)),
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/images/generations",
+            headers={"Authorization": "Bearer local-secret"},
+            json={"model": "gemini-4-carbon", "prompt": "test"},
+        )
+    assert response.status_code == 400
+    assert seen == []
+
+
+def test_image_generation_returns_upstream_error_and_rejects_missing_image_data() -> None:
+    credentials = FakeCredentials()
+    upstream_status = {"code": 400, "payload": {"error": {"message": "bad image request"}}}
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(upstream_status["code"], json=upstream_status["payload"])
+
+    app = create_app(
+        Settings(project="sample-project", location="global", proxy_api_key="".join(["local", "-secret"])),
+        credentials=credentials,
+        upstream_transport=httpx.MockTransport(handler),
+    )
+    with TestClient(app) as client:
+        upstream_error = client.post(
+            "/v1/images/generations",
+            headers={"Authorization": "Bearer local-secret"},
+            json={"prompt": "test"},
+        )
+        upstream_status.update(code=200, payload={"candidates": [{"content": {"parts": [{"text": "text only"}]}}]})
+        missing_image = client.post(
+            "/v1/images/generations",
+            headers={"Authorization": "Bearer local-secret"},
+            json={"prompt": "test"},
+        )
+    assert upstream_error.status_code == 400
+    assert upstream_error.json()["error"]["message"] == "bad image request"
+    assert missing_image.status_code == 502
+
+
+def test_image_generation_rejects_empty_prompt_without_upstream_call() -> None:
+    seen: list[httpx.Request] = []
+    app = create_app(
+        Settings(project="sample-project", location="global", proxy_api_key="".join(["local", "-secret"])),
+        credentials=FakeCredentials(),
+        upstream_transport=httpx.MockTransport(lambda request: seen.append(request)),
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/images/generations",
+            headers={"Authorization": "Bearer local-secret"},
+            json={"prompt": "  "},
+        )
+    assert response.status_code == 400
+    assert seen == []
+
+
+def test_image_generation_only_accepts_single_candidate() -> None:
+    seen: list[httpx.Request] = []
+    app = create_app(
+        Settings(project="sample-project", location="global", proxy_api_key="".join(["local", "-secret"])),
+        credentials=FakeCredentials(),
+        upstream_transport=httpx.MockTransport(lambda request: seen.append(request)),
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/images/generations",
+            headers={"Authorization": "Bearer local-secret"},
+            json={"prompt": "test", "n": 2},
+        )
+    assert response.status_code == 400
+    assert seen == []
+
+
+def test_image_generation_requires_proxy_key() -> None:
+    app = create_app(
+        Settings(project="sample-project", location="global", proxy_api_key="".join(["local", "-secret"])),
+        credentials=FakeCredentials(),
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/images/generations",
+            json={"model": "gemini-nano-banana-2.1", "prompt": "test"},
+        )
+    assert response.status_code == 401
+
+
+def test_video_creation_and_polling_use_veo_long_running_operations() -> None:
+    import json
+
+    credentials = FakeCredentials()
+    seen: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith(":predictLongRunning"):
+            return httpx.Response(200, json={"name": "projects/sample-project/locations/us-central1/publishers/google/models/veo-3.1-generate-001/operations/op-123"})
+        payload = json.loads(request.content)
+        assert payload["operationName"].endswith("/operations/op-123")
+        return httpx.Response(200, json={"name": payload["operationName"], "done": True, "response": {"videos": [{"gcsUri": "gs://bucket/video.mp4"}]}})
+
+    app = create_app(
+        Settings(project="sample-project", location="global", proxy_api_key="".join(["local", "-secret"])),
+        credentials=credentials,
+        upstream_transport=httpx.MockTransport(handler),
+    )
+    with TestClient(app) as client:
+        created = client.post(
+            "/v1/videos",
+            headers={"Authorization": "Bearer local-secret"},
+            json={"model": "veo-3.1-generate-001", "prompt": "A sunrise over Nairobi"},
+        )
+        operation_id = created.json()["id"]
+        polled = client.get(
+            created.json()["poll_url"],
+            headers={"Authorization": "Bearer local-secret"},
+        )
+
+    assert created.status_code == 200
+    assert created.json()["status"] == "processing"
+    assert operation_id == "projects/sample-project/locations/us-central1/publishers/google/models/veo-3.1-generate-001/operations/op-123"
+    assert polled.status_code == 200
+    assert polled.json()["status"] == "completed"
+    assert polled.json()["data"][0]["uri"] == "gs://bucket/video.mp4"
+    assert str(seen[0].url).startswith("https://us-central1-aiplatform.googleapis.com/")
+    assert seen[0].url.path.endswith("/models/veo-3.1-generate-001:predictLongRunning")
+    assert json.loads(seen[0].content)["instances"][0]["prompt"] == "A sunrise over Nairobi"
+
+
+def test_video_creation_rejects_non_veo_model_and_requires_key() -> None:
+    credentials = FakeCredentials()
+    seen: list[httpx.Request] = []
+    app = create_app(
+        Settings(project="sample-project", location="global", proxy_api_key="".join(["local", "-secret"])),
+        credentials=credentials,
+        upstream_transport=httpx.MockTransport(lambda request: seen.append(request)),
+    )
+    with TestClient(app) as client:
+        unauthorized = client.post("/v1/videos", json={"prompt": "test"})
+        invalid_model = client.post(
+            "/v1/videos",
+            headers={"Authorization": "Bearer local-secret"},
+            json={"model": "gemini-4-carbon", "prompt": "test"},
+        )
+    assert unauthorized.status_code == 401
+    assert invalid_model.status_code == 400
+    assert seen == []
+
+
+def test_video_polling_returns_processing_and_upstream_failure() -> None:
+    credentials = FakeCredentials()
+    polling = {"payload": {"name": "projects/sample-project/locations/us-central1/publishers/google/models/veo-3.1-generate-001/operations/op-123", "done": False}}
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=polling["payload"])
+
+    app = create_app(
+        Settings(project="sample-project", location="global", proxy_api_key="".join(["local", "-secret"])),
+        credentials=credentials,
+        upstream_transport=httpx.MockTransport(handler),
+    )
+    operation = "projects/sample-project/locations/us-central1/publishers/google/models/veo-3.1-generate-001/operations/op-123"
+    with TestClient(app) as client:
+        processing = client.get(f"/v1/videos/{operation}", headers={"Authorization": "Bearer local-secret"})
+        polling["payload"] = {"name": operation, "done": True, "error": {"code": 9, "message": "generation failed"}}
+        failed = client.get(f"/v1/videos/{operation}", headers={"Authorization": "Bearer local-secret"})
+        malformed = client.get("/v1/videos/not-an-operation", headers={"Authorization": "Bearer local-secret"})
+    assert processing.status_code == 200
+    assert processing.json()["status"] == "processing"
+    assert failed.json()["status"] == "failed"
+    assert failed.json()["error"]["message"] == "generation failed"
+    assert malformed.status_code == 400
+
+
+def test_video_polling_maps_google_generated_video_base64_response() -> None:
+    credentials = FakeCredentials()
+    operation = "projects/sample-project/locations/us-central1/publishers/google/models/veo-3.1-fast-generate-001/operations/op-456"
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "name": operation,
+            "done": True,
+            "response": {"predictions": [{"videos": [{"bytesBase64Encoded": "YWJj", "mimeType": "video/mp4"}]}]},
+        })
+
+    app = create_app(
+        Settings(project="sample-project", location="global", proxy_api_key="".join(["local", "-secret"])),
+        credentials=credentials,
+        upstream_transport=httpx.MockTransport(handler),
+    )
+    with TestClient(app) as client:
+        response = client.get(f"/v1/videos/{operation}", headers={"Authorization": "Bearer local-secret"})
+    assert response.status_code == 200
+    assert response.json()["data"] == [{"uri": None, "b64_json": "YWJj", "mime_type": "video/mp4"}]
+
+
+def test_video_polling_rejects_operation_from_another_project_or_region() -> None:
+    app = create_app(
+        Settings(project="sample-project", location="global", proxy_api_key="".join(["local", "-secret"])),
+        credentials=FakeCredentials(),
+        upstream_transport=httpx.MockTransport(lambda _: httpx.Response(200, json={})),
+    )
+    foreign_operations = [
+        "projects/other-project/locations/us-central1/publishers/google/models/veo-3.1-generate-001/operations/op-1",
+        "projects/sample-project/locations/europe-west4/publishers/google/models/veo-3.1-generate-001/operations/op-1",
+        "projects/sample-project/locations/us-central1/publishers/google/models/veo-3.1-generate-001/operations/op-1/extra",
+    ]
+    with TestClient(app) as client:
+        responses = [
+            client.get(f"/v1/videos/{operation}", headers={"Authorization": "Bearer local-secret"})
+            for operation in foreign_operations
+        ]
+    assert [response.status_code for response in responses] == [400, 400, 400]
+
+
+def test_model_discovery_paginates_and_returns_clear_permission_error() -> None:
+    credentials = FakeCredentials()
+    requests_seen: list[httpx.Request] = []
+    page = {"value": 0}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(request)
+        if request.url.host == "us-central1-aiplatform.googleapis.com":
+            return httpx.Response(403, json={"error": {"message": "permission denied"}})
+        if request.url.params.get("page_token") == "next":
+            return httpx.Response(200, json={"publisherModels": [{"name": "publishers/google/models/gemini-4-argon", "supportedActions": ["predict"]}]})
+        page["value"] += 1
+        return httpx.Response(200, json={
+            "publisherModels": [{"name": "publishers/google/models/gemini-4-carbon", "supportedActions": ["predict"]}],
+            "nextPageToken": "next",
+        })
+
+    app = create_app(
+        Settings(project="sample-project", location="global", proxy_api_key="".join(["local", "-secret"])),
+        credentials=credentials,
+        upstream_transport=httpx.MockTransport(handler),
+    )
+    with TestClient(app) as client:
+        response = client.get("/v1/models", headers={"Authorization": "Bearer local-secret"})
+        unauthorized = client.get("/v1/models")
+    assert response.status_code == 200
+    assert {item["id"] for item in response.json()["data"]} == {"gemini-4-carbon", "gemini-4-argon"}
+    assert response.json()["discovery_errors"]["video"]["status"] == 403
+    assert len(requests_seen) == 3
+    assert unauthorized.status_code == 401
 
 
 def test_anthropic_gemini_count_tokens_merges_consecutive_turns_and_handles_thinking() -> None:

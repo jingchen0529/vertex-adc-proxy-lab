@@ -1,4 +1,6 @@
-# Vertex AI ADC 反向代理
+# Vertex AI ADC 反向代理 Lab
+
+> 本地改造副本，基于上游 [SinerZ1/VertexADCProxy](https://github.com/SinerZ1/VertexADCProxy)。Python 模块仍为 `vertex_proxy`；本地发行包名为 `vertex-adc-proxy-lab`。
 
 这是一个 Python/FastAPI 反向代理，用于将本地 OpenAI 兼容请求和 Anthropic Messages 请求转发到 Vertex AI。代理本身通过 Application Default Credentials (ADC) 获取并自动刷新 Access Token，客户端无需直接接触 Google 凭据。
 
@@ -23,7 +25,7 @@
 
 1. 克隆或进入项目目录：
    ```cmd
-   cd vertex-proxy
+  cd vertex-adc-proxy-lab
    ```
 
 2. 创建并激活虚拟环境：
@@ -47,7 +49,7 @@
    rem 建议：配置此 API Key 保护代理，客户端将其作为 OpenAI API Key 使用
    set VERTEX_PROXY_API_KEY=change-me
 
-   rem 可选：仅用于 GET /v1/models 的本地模型列表响应
+   rem 可选：用于聊天路由配置；GET /v1/models 会实时查询项目 Model Garden 目录
    set VERTEX_MODELS=google/gemini-2.5-flash,google/gemini-2.5-pro
 
    rem Claude Code 使用 Gemini：Anthropic Messages <-> Vertex Gemini 协议转换
@@ -115,7 +117,45 @@ for chunk in stream:
     print(chunk)
 ```
 
-GET /v1/models 接口不会向上游 Google 发送查询，而是直接返回 VERTEX_MODELS 环境变量中配置的本地模型列表，从而避免产生额外的 Vertex API 调用请求。
+`GET /v1/models` 使用代理 ADC 查询当前项目的 Google Publisher Model Garden 目录，分页读取项目配置位置以及 Veo 所需的 `us-central1`，只返回有 `predict` action 且本代理具备对应调用适配器的 Gemini 聊天/图片模型和 Veo 视频模型。每项含 `type`、`endpoint`、`location` 和 `request_fields`，客户端按这些字段选择接口。它是项目目录/能力发现，不会实际发起推理；是否真的可调用仍以推理请求响应为准。调用方需要配置模型目录读取权限；403 会由接口返回，避免把无权查询误认为空目录。
+
+```powershell
+curl.exe --noproxy "*" -sS "http://127.0.0.1:10101/v1/models" `
+  -H "Authorization: Bearer $env:VERTEX_PROXY_API_KEY"
+```
+
+客户端路由规则：`type=chat` 请求 `POST /v1/chat/completions`；`type=image` 请求 `POST /v1/images/generations`；`type=video` 请求 `POST /v1/videos`，随后使用返回的 `poll_url` 查询异步任务。Veo 项的 `location` 是 `us-central1`，其他聊天/图片项使用代理的 Gemini 位置。
+
+### Gemini 图片生成
+
+`POST /v1/images/generations` 接受 OpenAI 风格的 JSON 请求，并通过 Gemini 原生 `generateContent` 生成图片。支持 `gemini-nano-banana-2.1`、`gemini-3.1-flash-image`、`gemini-3.1-flash-lite-image` 和 `gemini-3-pro-image`。返回 `data[].b64_json`（Base64 图片）、`mime_type` 和 `revised_prompt`。
+
+```powershell
+curl.exe --noproxy "*" -sS "http://127.0.0.1:10101/v1/images/generations" `
+  -H "Authorization: Bearer $env:VERTEX_PROXY_API_KEY" `
+  -H "Content-Type: application/json" `
+  -d '{"model":"gemini-nano-banana-2.1","prompt":"A cinematic landscape of Nairobi at sunrise","n":1,"aspect_ratio":"16:9","image_size":"1K"}'
+```
+
+客户端需将 `b64_json` 解码为图片文件。该端点不通过 OpenAI `/v1/images/edits` 或远端图片 URL 传图。
+
+### Veo 视频生成
+
+Veo 任务提交到 `us-central1`，独立于 Gemini 聊天代理的 `VERTEX_LOCATION`。`POST /v1/videos` 返回 Vertex 长任务 ID 和 `poll_url`；客户端应重复调用轮询地址，直至 `status` 为 `completed` 或 `failed`。完成时 `data[].uri` 是 Vertex 返回的 GCS URI，代理不代为下载视频。
+
+```powershell
+$job = curl.exe --noproxy "*" -sS "http://127.0.0.1:10102/v1/videos" `
+  -H "Authorization: Bearer $env:VERTEX_PROXY_API_KEY" `
+  -H "Content-Type: application/json" `
+  -d '{"model":"veo-3.1-fast-generate-001","prompt":"A cinematic aerial shot over Nairobi at sunrise","aspect_ratio":"16:9","duration_seconds":8,"resolution":"720p","sample_count":1}' | ConvertFrom-Json
+$job
+curl.exe --noproxy "*" -sS "http://127.0.0.1:10102$($job.poll_url)" `
+  -H "Authorization: Bearer $env:VERTEX_PROXY_API_KEY"
+```
+
+支持模型为 `veo-3.1-generate-001` 和 `veo-3.1-fast-generate-001`。每次轮询都会请求 Vertex；建议间隔数秒并在客户端设置总超时。Veo 权限、配额及账单仍由 Google Cloud 项目决定。
+
+Claude Code 等 Anthropic 协议客户端可以继续使用 `/v1/messages` 转换功能，但 Claude 别名不会出现在模型目录中，也不会被 `/v1/models/{id}` 接受。`VERTEX_MODELS` 仍用于聊天路由配置，不再作为模型发现目录的数据源。
 
 ### OpenAI Responses API (/v1/responses)
 
@@ -254,7 +294,7 @@ curl http://127.0.0.1:8000/healthz
 
 在 Windows Docker 环境下运行：
 ```cmd
-docker build -t vertex-adc-proxy .
+docker build -t vertex-adc-proxy-lab .
 docker run --rm -p 8000:8000 ^
   -e GOOGLE_CLOUD_PROJECT ^
   -e VERTEX_LOCATION ^
@@ -267,7 +307,7 @@ docker run --rm -p 8000:8000 ^
   -e VERTEX_ANTHROPIC_MODEL_MAP ^
   -e VERTEX_PROXY_LOG_MODE ^
   -v "%USERPROFILE%/.config/gcloud:/root/.config/gcloud:ro" ^
-  vertex-adc-proxy
+  vertex-adc-proxy-lab
 ```
 生产环境部署时请优先使用工作负载身份（Workload Identity）或绑定服务账号，切勿将个人 ADC 凭证文件直接打包到 Docker 镜像中。
 

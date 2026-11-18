@@ -647,31 +647,88 @@ def create_app(
         if not _authorized(request, config.proxy_api_key):
             return _error(401, "Invalid proxy API key", "authentication_error")
         now = int(datetime.now(timezone.utc).timestamp())
-        data = []
-        for model in config.models:
-            norm_model = model.removeprefix("google/")
-            data.append({
-                "id": norm_model,
-                "display_name": norm_model,
-                "name": norm_model,
-                "object": "model",
-                "created": now,
-                "owned_by": "google",
-            })
-            if norm_model.startswith("gemini-"):
-                claude_alias = "claude-" + norm_model[len("gemini-"):]
-                data.append({
-                    "id": claude_alias,
-                    "display_name": norm_model,
-                    "name": norm_model,
-                    "object": "model",
-                    "created": now,
-                    "owned_by": "google",
-                })
-        return {
-            "object": "list",
-            "data": data,
+        client: httpx.AsyncClient = request.app.state.upstream_client
+        token_provider: AdcTokenProvider = request.app.state.token_provider
+        image_models = {
+            "gemini-nano-banana-2.1",
+            "gemini-3.1-flash-image",
+            "gemini-3.1-flash-lite-image",
+            "gemini-3-pro-image",
         }
+        headers = {
+            "authorization": f"Bearer {await token_provider.token()}",
+            "x-goog-user-project": config.project,
+        }
+        models_by_id: dict[str, dict[str, Any]] = {}
+        discovery_errors: dict[str, dict[str, Any]] = {}
+        try:
+            locations = list(dict.fromkeys([config.location, "us-central1"]))
+            for discovery_location in locations:
+                discovery_url = f"https://{('aiplatform.googleapis.com' if discovery_location == 'global' else f'{discovery_location}-aiplatform.googleapis.com')}/v1beta1/projects/{config.project}/locations/{discovery_location}/publishers/google/models"
+                page_token = None
+                for _ in range(100):
+                    params: dict[str, Any] = {"page_size": 300}
+                    if page_token:
+                        params["page_token"] = page_token
+                    response = await client.get(discovery_url, params=params, headers=headers)
+                    if response.status_code >= 400:
+                        if discovery_location == config.location:
+                            return JSONResponse(status_code=response.status_code, content=response.json())
+                        discovery_errors["video"] = {"status": response.status_code, "message": "Veo model discovery failed for us-central1"}
+                        break
+                    result = response.json()
+                    raw_models = result.get("publisherModels", [])
+                    for model_data in raw_models:
+                        model_name = model_data.get("name", "").rstrip("/").split("/")[-1].split("@", 1)[0]
+                        actions = {str(action).lower() for action in model_data.get("supportedActions", [])}
+                        if "predict" not in actions:
+                            continue
+                        if model_name.startswith("veo-"):
+                            if discovery_location != "us-central1":
+                                continue
+                            if model_name not in {"veo-3.1-generate-001", "veo-3.1-fast-generate-001"}:
+                                continue
+                            model_type = "video"
+                            endpoint = "/v1/videos"
+                            request_fields = ["prompt", "aspect_ratio", "duration_seconds", "resolution", "sample_count"]
+                        elif model_name.startswith("gemini-") and ("image" in model_name or "nano-banana" in model_name):
+                            if discovery_location != config.location:
+                                continue
+                            if model_name not in image_models:
+                                continue
+                            model_type = "image"
+                            endpoint = "/v1/images/generations"
+                            request_fields = ["prompt", "n=1", "aspect_ratio", "image_size"]
+                        elif model_name.startswith("gemini-") and not any(kind in model_name for kind in ("embedding", "tts", "transcribe", "live", "omni", "robotics")):
+                            if discovery_location != config.location:
+                                continue
+                            model_type = "chat"
+                            endpoint = "/v1/chat/completions"
+                            request_fields = ["messages"]
+                        else:
+                            continue
+                        models_by_id[model_name] = {
+                            "id": model_name,
+                            "display_name": model_name,
+                            "name": model_name,
+                            "object": "model",
+                            "created": now,
+                            "owned_by": "google",
+                            "type": model_type,
+                            "endpoint": endpoint,
+                            "base_url": "/v1",
+                            "location": discovery_location,
+                            "request_fields": request_fields,
+                        }
+                    page_token = result.get("nextPageToken")
+                    if not page_token:
+                        break
+                else:
+                    raise ValueError("Model Garden returned too many pages")
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            LOGGER.warning("Model Garden discovery failed: %s", exc.__class__.__name__)
+            return _error(502, "Could not discover models for this project", "model_discovery_error")
+        return {"object": "list", "data": list(models_by_id.values()), "discovery_errors": discovery_errors}
 
     @application.get("/v1/models/{model_id:path}")
     async def get_model(request: Request, model_id: str):
@@ -685,10 +742,7 @@ def create_app(
             requested_raw = requested_raw[len("google/"):]
             requested_lower = requested_raw.lower()
 
-        if requested_lower.startswith("claude-"):
-            resolved_gemini = "gemini-" + requested_raw[len("claude-"):]
-        else:
-            resolved_gemini = requested_raw
+        resolved_gemini = requested_raw
 
         if config.models:
             matched = False
@@ -717,6 +771,7 @@ def create_app(
         *,
         prepare: Callable[[bytes, Settings], tuple[str, bytes]] | None = None,
         response_adapter: Any | None = None,
+        json_response_adapter: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         preprocess_openai_model: bool = False,
         forward_query: bool = True,
     ):
@@ -854,6 +909,29 @@ def create_app(
                 req_info=(request, req_body_str),
             )
             return _error(404, err_msg, "invalid_request_error")
+
+        if json_response_adapter is not None:
+            try:
+                raw_response = await response.aread()
+                if response.status_code >= 400:
+                    error_body = json.loads(raw_response)
+                    return JSONResponse(status_code=response.status_code, content=error_body)
+                payload = json.loads(raw_response)
+                adapted = json_response_adapter(payload)
+                _log_response(
+                    req_id,
+                    response.status_code,
+                    json.dumps(adapted, ensure_ascii=False),
+                    log_mode,
+                    _response_headers(response),
+                    req_info=(request, req_body_str),
+                )
+                return JSONResponse(status_code=response.status_code, content=adapted)
+            except (ValueError, KeyError, TypeError) as exc:
+                _log_response(req_id, 502, str(exc), log_mode, req_info=(request, req_body_str))
+                return _error(502, f"Invalid Vertex JSON response: {exc}", "upstream_error")
+            finally:
+                await response.aclose()
 
         response_headers = _response_headers(response)
         if response_adapter is not None:
@@ -1052,6 +1130,167 @@ def create_app(
             response_adapter=adapter,
             forward_query=False,
         )
+
+    @application.post("/v1/images/generations")
+    async def generate_image(request: Request):
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("请求体必须是 JSON 对象")
+            model = payload.get("model", "gemini-nano-banana-2.1")
+            prompt = payload.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError("prompt 必须是非空字符串")
+            if model not in {"gemini-nano-banana-2.1", "gemini-3.1-flash-image", "gemini-3.1-flash-lite-image", "gemini-3-pro-image"}:
+                raise ValueError("model 必须是已支持的 Gemini 图片模型")
+            count = payload.get("n", 1)
+            if count != 1 or isinstance(count, bool):
+                raise ValueError("当前接口只支持 n=1")
+            generation_config: dict[str, Any] = {
+                "responseModalities": ["TEXT", "IMAGE"],
+            }
+            image_config = {}
+            if isinstance(payload.get("aspect_ratio"), str):
+                image_config["aspectRatio"] = payload["aspect_ratio"]
+            if isinstance(payload.get("image_size"), str):
+                image_config["imageSize"] = payload["image_size"]
+            if image_config:
+                generation_config["imageConfig"] = image_config
+            native_body = {
+                "contents": [{"role": "user", "parts": [{"text": prompt.strip()}]}],
+                "generationConfig": generation_config,
+            }
+            url = f"{request.app.state.settings.native_base_url('v1beta1')}/publishers/google/models/{model}:generateContent"
+        except (ValueError, TypeError) as exc:
+            return _error(400, str(exc), "invalid_request_error")
+
+        def prepare(_: bytes, config: Settings) -> tuple[str, bytes]:
+            return url, json.dumps(native_body, ensure_ascii=False).encode("utf-8")
+
+        def adapt_image_response(result: dict[str, Any]) -> dict[str, Any]:
+            images = []
+            text_parts = []
+            for candidate in result.get("candidates", []):
+                for part in candidate.get("content", {}).get("parts", []):
+                    if isinstance(part.get("text"), str):
+                        text_parts.append(part["text"])
+                    image = part.get("inlineData") or part.get("inline_data")
+                    if isinstance(image, dict) and isinstance(image.get("data"), str):
+                        images.append({
+                            "b64_json": image["data"],
+                            "mime_type": image.get("mimeType") or image.get("mime_type") or "image/png",
+                            "revised_prompt": "".join(text_parts).strip() or prompt.strip(),
+                        })
+            if not images:
+                raise ValueError("Vertex returned no generated image data")
+            return {"created": int(datetime.now(timezone.utc).timestamp()), "data": images}
+
+        return await proxy(
+            request,
+            prepare=prepare,
+            json_response_adapter=adapt_image_response,
+            forward_query=False,
+        )
+
+    @application.post("/v1/videos")
+    async def create_video(request: Request):
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("请求体必须是 JSON 对象")
+            model = payload.get("model", "veo-3.1-generate-001")
+            prompt = payload.get("prompt")
+            if model not in {"veo-3.1-generate-001", "veo-3.1-fast-generate-001"}:
+                raise ValueError("model 必须是 veo-3.1-generate-001 或 veo-3.1-fast-generate-001")
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError("prompt 必须是非空字符串")
+            instance: dict[str, Any] = {"prompt": prompt.strip()}
+            if isinstance(payload.get("negative_prompt"), str):
+                instance["negativePrompt"] = payload["negative_prompt"]
+            parameters: dict[str, Any] = {}
+            for source, target in (("aspect_ratio", "aspectRatio"), ("duration_seconds", "durationSeconds"), ("resolution", "resolution"), ("sample_count", "sampleCount"), ("seed", "seed")):
+                if source in payload:
+                    parameters[target] = payload[source]
+            native_body = {"instances": [instance], "parameters": parameters}
+            location = "us-central1"
+            upstream_url = f"https://{location}-aiplatform.googleapis.com/v1/projects/{request.app.state.settings.project}/locations/{location}/publishers/google/models/{model}:predictLongRunning"
+        except (ValueError, TypeError) as exc:
+            return _error(400, str(exc), "invalid_request_error")
+
+        def prepare(_: bytes, config: Settings) -> tuple[str, bytes]:
+            return upstream_url, json.dumps(native_body, ensure_ascii=False).encode("utf-8")
+
+        def adapt_video_creation(result: dict[str, Any]) -> dict[str, Any]:
+            operation = result.get("name")
+            if not isinstance(operation, str) or not operation:
+                raise ValueError("Vertex response did not include an operation name")
+            return {
+                "id": operation,
+                "object": "video",
+                "model": model,
+                "status": "completed" if result.get("done") else "processing",
+                "poll_url": f"/v1/videos/{operation}",
+            }
+
+        return await proxy(request, prepare=prepare, json_response_adapter=adapt_video_creation, forward_query=False)
+
+    @application.get("/v1/videos/{operation_id:path}")
+    async def get_video(request: Request, operation_id: str):
+        try:
+            operation = operation_id.strip("/")
+            marker = "/publishers/google/models/"
+            if marker not in operation or "/operations/" not in operation:
+                raise ValueError("operation_id 必须使用创建任务响应中的 id")
+            expected_prefix = f"projects/{request.app.state.settings.project}/locations/us-central1"
+            if not operation.startswith(expected_prefix + "/"):
+                raise ValueError("operation_id 不属于当前项目的 us-central1 区域")
+            model = operation.split(marker, 1)[1].split("/", 1)[0]
+            if model not in {"veo-3.1-generate-001", "veo-3.1-fast-generate-001"}:
+                raise ValueError("operation_id 中的模型不是受支持的 Veo 模型")
+            expected_operation = f"{expected_prefix}{marker}{model}/operations/"
+            if not operation.startswith(expected_operation) or not operation[len(expected_operation):] or "/" in operation[len(expected_operation):]:
+                raise ValueError("operation_id 格式无效")
+            request_body = {"operationName": operation}
+            location = "us-central1"
+            upstream_url = f"https://{location}-aiplatform.googleapis.com/v1/projects/{request.app.state.settings.project}/locations/{location}/publishers/google/models/{model}:fetchPredictOperation"
+        except ValueError as exc:
+            return _error(400, str(exc), "invalid_request_error")
+
+        def prepare(_: bytes, config: Settings) -> tuple[str, bytes]:
+            return upstream_url, json.dumps(request_body).encode("utf-8")
+
+        def adapt_video_operation(result: dict[str, Any]) -> dict[str, Any]:
+            done = bool(result.get("done"))
+            if "error" in result:
+                status = "failed"
+            elif done:
+                status = "completed"
+            else:
+                status = "processing"
+            response = result.get("response") or {}
+            videos = response.get("videos", []) if isinstance(response, dict) else []
+            if not videos and isinstance(response, dict):
+                videos = response.get("generatedVideos", [])
+            if not videos and isinstance(response, dict):
+                videos = [video for prediction in response.get("predictions", []) if isinstance(prediction, dict) for video in prediction.get("videos", [])]
+            return {
+                "id": result.get("name", operation),
+                "object": "video",
+                "status": status,
+                "done": done,
+                "error": result.get("error"),
+                "data": [
+                    {
+                        "uri": item.get("gcsUri") or item.get("uri") or (item.get("video") or {}).get("uri"),
+                        "b64_json": item.get("bytesBase64Encoded") or (item.get("video") or {}).get("bytesBase64Encoded"),
+                        "mime_type": item.get("mimeType", "video/mp4"),
+                    }
+                    for item in videos
+                    if isinstance(item, dict)
+                ],
+            }
+
+        return await proxy(request, prepare=prepare, json_response_adapter=adapt_video_operation, forward_query=False)
 
     @application.api_route(
         "/v1/{path:path}",

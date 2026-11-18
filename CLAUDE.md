@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **Install package with dev dependencies:** `pip install -e .[test,gui]`
 - **Run GUI desktop client:** `python gui.py`
 - **Build GUI executable:** `python build_gui.py`
-- **Build Docker image:** `docker build -t vertex-adc-proxy .`
+- **Build Docker image:** `docker build -t vertex-adc-proxy-lab .`
 
 ## Environment Setup Requirements
 

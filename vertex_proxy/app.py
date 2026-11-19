@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import secrets
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -147,6 +148,8 @@ class Settings:
     location: str
     proxy_api_key: str | None = None
     models: tuple[str, ...] = ()
+    model_garden_publishers: tuple[str, ...] = ("google",)
+    model_garden_cache_seconds: float = 30.0
     connect_timeout: float = 10.0
     read_timeout: float | None = 300.0
     token_refresh_skew: float = 300.0
@@ -175,6 +178,19 @@ class Settings:
         )
         raw_models = source.get("VERTEX_MODELS", "")
         models = tuple(dict.fromkeys(item.strip() for item in raw_models.split(",") if item.strip()))
+        raw_publishers = source.get("VERTEX_MODEL_GARDEN_PUBLISHERS", "google")
+        model_garden_publishers = tuple(
+            dict.fromkeys(
+                item.strip().lower()
+                for item in raw_publishers.split(",")
+                if item.strip()
+            )
+        ) or ("google",)
+        model_garden_cache_seconds = _positive_float(
+            source.get("VERTEX_MODEL_GARDEN_CACHE_SECONDS", "30"),
+            "VERTEX_MODEL_GARDEN_CACHE_SECONDS",
+            allow_zero=True,
+        )
         agent_tool_mode = source.get("VERTEX_AGENT_TOOL_MODE", "best_effort").strip().lower()
         try:
             agent_max_iterations = int(source.get("VERTEX_AGENT_MAX_ITERATIONS", "5"))
@@ -190,6 +206,8 @@ class Settings:
             location=location,
             proxy_api_key=source.get("VERTEX_PROXY_API_KEY") or None,
             models=models,
+            model_garden_publishers=model_garden_publishers,
+            model_garden_cache_seconds=model_garden_cache_seconds,
             connect_timeout=_positive_float(
                 source.get("VERTEX_CONNECT_TIMEOUT", "10"),
                 "VERTEX_CONNECT_TIMEOUT",
@@ -221,10 +239,286 @@ class Settings:
         )
 
     def native_base_url(self, api_version: str) -> str:
+        return self.native_base_url_for_location(api_version, self.location)
+
+    def native_base_url_for_location(self, api_version: str, location: str) -> str:
+        if location == "global":
+            host = "aiplatform.googleapis.com"
+        elif location in {"us", "eu"}:
+            host = f"aiplatform.{location}.rep.googleapis.com"
+        else:
+            host = f"{location}-aiplatform.googleapis.com"
         return (
-            f"https://{self.upstream_host}/{api_version}/projects/{self.project}"
-            f"/locations/{self.location}"
+            f"https://{host}/{api_version}/projects/{self.project}"
+            f"/locations/{location}"
         )
+
+
+_IMAGE_ADAPTER_MODELS = {
+    "gemini-nano-banana-2.1",
+    "gemini-3.1-flash-image",
+    "gemini-3.1-flash-lite-image",
+    "gemini-3-pro-image",
+}
+_VIDEO_ADAPTER_MODELS = {
+    "veo-3.1-generate-001",
+    "veo-3.1-fast-generate-001",
+}
+
+
+@dataclass(frozen=True)
+class ModelDescriptor:
+    """A Model Garden catalog entry plus the route this proxy can expose."""
+
+    id: str
+    model_id: str
+    publisher: str
+    source_name: str
+    location: str
+    supported_actions: tuple[str, ...]
+    model_type: str
+    adapter: str | None
+
+    @property
+    def endpoint(self) -> str:
+        if self.adapter == "chat":
+            return "/v1/chat/completions"
+        if self.adapter == "image":
+            return "/v1/images/generations"
+        if self.adapter == "video":
+            return "/v1/videos"
+        return f"/v1/model-garden/{self.publisher}/{self.model_id}"
+
+    @property
+    def request_fields(self) -> list[str]:
+        if self.adapter == "chat":
+            return ["messages"]
+        if self.adapter == "image":
+            return ["prompt", "n=1", "aspect_ratio", "image_size"]
+        if self.adapter == "video":
+            return ["prompt", "aspect_ratio", "duration_seconds", "resolution", "sample_count"]
+        return ["action", "request"]
+
+    def as_openai_model(self, created: int) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "display_name": self.model_id,
+            "name": self.model_id,
+            "object": "model",
+            "created": created,
+            "owned_by": self.publisher,
+            "type": self.model_type,
+            "endpoint": self.endpoint,
+            "base_url": "/v1",
+            "location": self.location,
+            "publisher": self.publisher,
+            "source_name": self.source_name,
+            "supported_actions": list(self.supported_actions),
+            "availability": "catalog_visible",
+            "verification": "not_probed",
+            "adapter": self.adapter or "native",
+            "request_fields": self.request_fields,
+        }
+
+
+@dataclass(frozen=True)
+class ModelCatalogSnapshot:
+    models: tuple[ModelDescriptor, ...]
+    errors: dict[str, dict[str, Any]]
+    created: int
+
+    def by_id(self) -> dict[str, ModelDescriptor]:
+        result: dict[str, ModelDescriptor] = {}
+        for model in self.models:
+            aliases = {model.id, model.model_id, f"{model.publisher}/{model.model_id}"}
+            for alias in aliases:
+                result[alias.lower()] = model
+        return result
+
+
+class ModelDiscoveryError(RuntimeError):
+    def __init__(self, status_code: int, payload: Any) -> None:
+        self.status_code = status_code
+        self.payload = payload
+        super().__init__(f"Model Garden discovery failed with HTTP {status_code}")
+
+
+class ModelCatalog:
+    """Refreshes the project catalog periodically and resolves model aliases."""
+
+    def __init__(self, ttl_seconds: float = 30.0) -> None:
+        self._ttl_seconds = ttl_seconds
+        self._snapshot: ModelCatalogSnapshot | None = None
+        self._refreshed_at = 0.0
+        self._lock = asyncio.Lock()
+
+    async def get(
+        self,
+        config: Settings,
+        client: httpx.AsyncClient,
+        token_provider: "AdcTokenProvider",
+    ) -> ModelCatalogSnapshot:
+        if self._snapshot is not None and time.monotonic() - self._refreshed_at < self._ttl_seconds:
+            return self._snapshot
+        async with self._lock:
+            if self._snapshot is not None and time.monotonic() - self._refreshed_at < self._ttl_seconds:
+                return self._snapshot
+            snapshot = await _discover_model_catalog(config, client, token_provider)
+            self._snapshot = snapshot
+            self._refreshed_at = time.monotonic()
+            return snapshot
+
+    async def resolve(
+        self,
+        model_id: str,
+        config: Settings,
+        client: httpx.AsyncClient,
+        token_provider: "AdcTokenProvider",
+    ) -> ModelDescriptor | None:
+        snapshot = await self.get(config, client, token_provider)
+        return snapshot.by_id().get(model_id.strip().lower())
+
+
+def _model_parts(source_name: str) -> tuple[str, str]:
+    parts = [part for part in source_name.strip("/").split("/") if part]
+    publisher = "google"
+    if "publishers" in parts:
+        publisher_index = parts.index("publishers")
+        if publisher_index + 1 < len(parts):
+            publisher = parts[publisher_index + 1]
+    model_id = parts[-1] if parts else source_name.strip("/")
+    return publisher.lower(), model_id.split("@", 1)[0]
+
+
+def _model_type(model_id: str, actions: tuple[str, ...]) -> str:
+    normalized = model_id.lower()
+    action_names = {action.lower() for action in actions}
+    if normalized.startswith("veo-") or "video" in normalized:
+        return "video"
+    if any(marker in normalized for marker in ("image", "imagen", "nano-banana", "banana")):
+        return "image"
+    if any(marker in normalized for marker in ("embedding", "text-embedding")):
+        return "embedding"
+    if any(marker in normalized for marker in ("audio", "tts", "speech", "transcrib", "music", "lyria")):
+        return "audio"
+    if "generatecontent" in action_names or normalized.startswith(("gemini-", "claude-")):
+        return "chat"
+    return "other"
+
+
+def _descriptor_from_model_data(model_data: Mapping[str, Any], location: str) -> ModelDescriptor | None:
+    source_name = str(model_data.get("name") or "").strip()
+    if not source_name:
+        return None
+    raw_actions = model_data.get("supportedActions") or model_data.get("supported_actions") or []
+    if isinstance(raw_actions, Mapping):
+        raw_actions = list(raw_actions.keys())
+    elif not isinstance(raw_actions, (list, tuple)):
+        return None
+    actions = tuple(
+        dict.fromkeys(
+            action.strip()
+            for action in raw_actions
+            if isinstance(action, str) and action.strip()
+        )
+    )
+    if not actions:
+        return None
+    publisher, model_id = _model_parts(source_name)
+    if not model_id:
+        return None
+    model_type = _model_type(model_id, actions)
+    canonical_id = model_id if publisher == "google" else f"{publisher}/{model_id}"
+    normalized_model = model_id.lower()
+    action_names = {action.lower() for action in actions}
+    adapter: str | None = None
+    if publisher == "google" and model_type == "chat" and (
+        "generatecontent" in action_names or "predict" in action_names
+    ):
+        adapter = "chat"
+    elif publisher == "google" and normalized_model in _IMAGE_ADAPTER_MODELS and (
+        "generatecontent" in action_names or "predict" in action_names
+    ):
+        adapter = "image"
+    elif publisher == "google" and normalized_model in _VIDEO_ADAPTER_MODELS and "predict" in action_names:
+        adapter = "video"
+    return ModelDescriptor(
+        id=canonical_id,
+        model_id=model_id,
+        publisher=publisher,
+        source_name=source_name,
+        location=location,
+        supported_actions=actions,
+        model_type=model_type,
+        adapter=adapter,
+    )
+
+
+async def _discover_model_catalog(
+    config: Settings,
+    client: httpx.AsyncClient,
+    token_provider: "AdcTokenProvider",
+) -> ModelCatalogSnapshot:
+    headers = {
+        "authorization": f"Bearer {await token_provider.token()}",
+        "x-goog-user-project": config.project,
+    }
+    locations = list(dict.fromkeys([config.location, "us-central1"]))
+    descriptors: dict[str, ModelDescriptor] = {}
+    errors: dict[str, dict[str, Any]] = {}
+    try:
+        for publisher in config.model_garden_publishers:
+            for discovery_location in locations:
+                host = "aiplatform.googleapis.com" if discovery_location == "global" else f"{discovery_location}-aiplatform.googleapis.com"
+                discovery_url = (
+                    f"https://{host}/v1beta1/projects/{config.project}/locations/{discovery_location}"
+                    f"/publishers/{publisher}/models"
+                )
+                page_token = None
+                for _ in range(100):
+                    params: dict[str, Any] = {"page_size": 300}
+                    if page_token:
+                        params["page_token"] = page_token
+                    response = await client.get(discovery_url, params=params, headers=headers)
+                    if response.status_code >= 400:
+                        is_primary = publisher == "google" and discovery_location == config.location
+                        if is_primary:
+                            try:
+                                payload = response.json()
+                            except ValueError:
+                                payload = {"error": {"message": response.text}}
+                            raise ModelDiscoveryError(response.status_code, payload)
+                        error_key = "video" if publisher == "google" and discovery_location == "us-central1" else f"{publisher}:{discovery_location}"
+                        errors[error_key] = {
+                            "status": response.status_code,
+                            "message": f"Model Garden discovery failed for {publisher} in {discovery_location}",
+                        }
+                        break
+                    result = response.json()
+                    raw_models = result.get("publisherModels") or result.get("models") or []
+                    for model_data in raw_models:
+                        if not isinstance(model_data, Mapping):
+                            continue
+                        descriptor = _descriptor_from_model_data(model_data, discovery_location)
+                        if descriptor is None:
+                            continue
+                        if descriptor.id not in descriptors:
+                            descriptors[descriptor.id] = descriptor
+                    page_token = result.get("nextPageToken")
+                    if not page_token:
+                        break
+                else:
+                    raise ValueError("Model Garden returned too many pages")
+    except ModelDiscoveryError:
+        raise
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        LOGGER.warning("Model Garden discovery failed: %s", exc.__class__.__name__)
+        raise ModelDiscoveryError(502, {"error": {"message": "Could not discover models for this project"}}) from exc
+    return ModelCatalogSnapshot(
+        models=tuple(descriptors.values()),
+        errors=errors,
+        created=int(datetime.now(timezone.utc).timestamp()),
+    )
 
 
 class AdcTokenProvider:
@@ -608,6 +902,7 @@ def create_app(
         application.state.upstream_client = client
         application.state.agent_state_store = state_store
         application.state.agent_runtime = AgentRuntime(state_store)
+        application.state.model_catalog = ModelCatalog(config.model_garden_cache_seconds)
         LOGGER.info(
             "Vertex proxy ready: project=%s location=%s upstream=%s",
             config.project,
@@ -646,124 +941,39 @@ def create_app(
         config: Settings = request.app.state.settings
         if not _authorized(request, config.proxy_api_key):
             return _error(401, "Invalid proxy API key", "authentication_error")
-        now = int(datetime.now(timezone.utc).timestamp())
         client: httpx.AsyncClient = request.app.state.upstream_client
         token_provider: AdcTokenProvider = request.app.state.token_provider
-        image_models = {
-            "gemini-nano-banana-2.1",
-            "gemini-3.1-flash-image",
-            "gemini-3.1-flash-lite-image",
-            "gemini-3-pro-image",
-        }
-        headers = {
-            "authorization": f"Bearer {await token_provider.token()}",
-            "x-goog-user-project": config.project,
-        }
-        models_by_id: dict[str, dict[str, Any]] = {}
-        discovery_errors: dict[str, dict[str, Any]] = {}
         try:
-            locations = list(dict.fromkeys([config.location, "us-central1"]))
-            for discovery_location in locations:
-                discovery_url = f"https://{('aiplatform.googleapis.com' if discovery_location == 'global' else f'{discovery_location}-aiplatform.googleapis.com')}/v1beta1/projects/{config.project}/locations/{discovery_location}/publishers/google/models"
-                page_token = None
-                for _ in range(100):
-                    params: dict[str, Any] = {"page_size": 300}
-                    if page_token:
-                        params["page_token"] = page_token
-                    response = await client.get(discovery_url, params=params, headers=headers)
-                    if response.status_code >= 400:
-                        if discovery_location == config.location:
-                            return JSONResponse(status_code=response.status_code, content=response.json())
-                        discovery_errors["video"] = {"status": response.status_code, "message": "Veo model discovery failed for us-central1"}
-                        break
-                    result = response.json()
-                    raw_models = result.get("publisherModels", [])
-                    for model_data in raw_models:
-                        model_name = model_data.get("name", "").rstrip("/").split("/")[-1].split("@", 1)[0]
-                        actions = {str(action).lower() for action in model_data.get("supportedActions", [])}
-                        if "predict" not in actions:
-                            continue
-                        if model_name.startswith("veo-"):
-                            if discovery_location != "us-central1":
-                                continue
-                            if model_name not in {"veo-3.1-generate-001", "veo-3.1-fast-generate-001"}:
-                                continue
-                            model_type = "video"
-                            endpoint = "/v1/videos"
-                            request_fields = ["prompt", "aspect_ratio", "duration_seconds", "resolution", "sample_count"]
-                        elif model_name.startswith("gemini-") and ("image" in model_name or "nano-banana" in model_name):
-                            if discovery_location != config.location:
-                                continue
-                            if model_name not in image_models:
-                                continue
-                            model_type = "image"
-                            endpoint = "/v1/images/generations"
-                            request_fields = ["prompt", "n=1", "aspect_ratio", "image_size"]
-                        elif model_name.startswith("gemini-") and not any(kind in model_name for kind in ("embedding", "tts", "transcribe", "live", "omni", "robotics")):
-                            if discovery_location != config.location:
-                                continue
-                            model_type = "chat"
-                            endpoint = "/v1/chat/completions"
-                            request_fields = ["messages"]
-                        else:
-                            continue
-                        models_by_id[model_name] = {
-                            "id": model_name,
-                            "display_name": model_name,
-                            "name": model_name,
-                            "object": "model",
-                            "created": now,
-                            "owned_by": "google",
-                            "type": model_type,
-                            "endpoint": endpoint,
-                            "base_url": "/v1",
-                            "location": discovery_location,
-                            "request_fields": request_fields,
-                        }
-                    page_token = result.get("nextPageToken")
-                    if not page_token:
-                        break
-                else:
-                    raise ValueError("Model Garden returned too many pages")
-        except (httpx.HTTPError, ValueError, KeyError) as exc:
-            LOGGER.warning("Model Garden discovery failed: %s", exc.__class__.__name__)
-            return _error(502, "Could not discover models for this project", "model_discovery_error")
-        return {"object": "list", "data": list(models_by_id.values()), "discovery_errors": discovery_errors}
+            catalog: ModelCatalogSnapshot = await request.app.state.model_catalog.get(
+                config,
+                client,
+                token_provider,
+            )
+        except ModelDiscoveryError as exc:
+            return JSONResponse(status_code=exc.status_code, content=exc.payload)
+        return {
+            "object": "list",
+            "data": [model.as_openai_model(catalog.created) for model in catalog.models],
+            "discovery_errors": catalog.errors,
+        }
 
     @application.get("/v1/models/{model_id:path}")
     async def get_model(request: Request, model_id: str):
         config: Settings = request.app.state.settings
         if not _authorized(request, config.proxy_api_key):
             return _error(401, "Invalid proxy API key", "authentication_error")
-
-        requested_raw = model_id.strip()
-        requested_lower = requested_raw.lower()
-        if requested_lower.startswith("google/"):
-            requested_raw = requested_raw[len("google/"):]
-            requested_lower = requested_raw.lower()
-
-        resolved_gemini = requested_raw
-
-        if config.models:
-            matched = False
-            for m in config.models:
-                m_norm = m.removeprefix("google/")
-                if m_norm.lower() == resolved_gemini.lower() or m.lower() == model_id.lower():
-                    resolved_gemini = m_norm
-                    matched = True
-                    break
-            if not matched:
-                return _error(404, f"Model '{model_id}' not found or not enabled", "invalid_request_error")
-
-        now = int(datetime.now(timezone.utc).timestamp())
-        return {
-            "id": model_id,
-            "display_name": resolved_gemini,
-            "name": resolved_gemini,
-            "object": "model",
-            "created": now,
-            "owned_by": "google",
-        }
+        try:
+            catalog: ModelCatalogSnapshot = await request.app.state.model_catalog.get(
+                config,
+                request.app.state.upstream_client,
+                request.app.state.token_provider,
+            )
+        except ModelDiscoveryError as exc:
+            return JSONResponse(status_code=exc.status_code, content=exc.payload)
+        descriptor = catalog.by_id().get(model_id.strip().lower())
+        if descriptor is None:
+            return _error(404, f"Model '{model_id}' not found in the project Model Garden catalog", "invalid_request_error")
+        return descriptor.as_openai_model(catalog.created)
 
     async def proxy(
         request: Request,
@@ -1291,6 +1501,59 @@ def create_app(
             }
 
         return await proxy(request, prepare=prepare, json_response_adapter=adapt_video_operation, forward_query=False)
+
+    @application.post("/v1/model-garden/{model_id:path}")
+    async def model_garden_proxy(request: Request, model_id: str):
+        config: Settings = request.app.state.settings
+        if not _authorized(request, config.proxy_api_key):
+            return _error(401, "Invalid proxy API key", "authentication_error")
+        try:
+            descriptor = await request.app.state.model_catalog.resolve(
+                model_id,
+                config,
+                request.app.state.upstream_client,
+                request.app.state.token_provider,
+            )
+            if descriptor is None:
+                return _error(404, f"Model '{model_id}' was not found in the project Model Garden catalog", "invalid_request_error")
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("请求体必须是 JSON 对象")
+            action = payload.get("action")
+            if action is None and len(descriptor.supported_actions) == 1:
+                action = descriptor.supported_actions[0]
+            if not isinstance(action, str) or not action.strip():
+                raise ValueError("请求体必须包含 action，且 action 必须来自 supported_actions")
+            action_match = next(
+                (candidate for candidate in descriptor.supported_actions if candidate.lower() == action.strip().lower()),
+                None,
+            )
+            if action_match is None:
+                raise ValueError(
+                    f"action '{action}' 不受模型支持，可用 action: {', '.join(descriptor.supported_actions)}"
+                )
+            native_request = payload.get("request")
+            if not isinstance(native_request, dict):
+                raise ValueError("请求体必须包含 request JSON 对象")
+            upstream_url = (
+                config.native_base_url_for_location("v1beta1", descriptor.location)
+                + f"/publishers/{descriptor.publisher}/models/{descriptor.model_id}:{action_match}"
+            )
+            body = json.dumps(native_request, ensure_ascii=False).encode("utf-8")
+        except (ValueError, TypeError) as exc:
+            return _error(400, str(exc), "invalid_request_error")
+        except ModelDiscoveryError as exc:
+            return JSONResponse(status_code=exc.status_code, content=exc.payload)
+
+        def prepare(_: bytes, __: Settings) -> tuple[str, bytes]:
+            return upstream_url, body
+
+        return await proxy(
+            request,
+            prepare=prepare,
+            json_response_adapter=lambda payload: payload,
+            forward_query=False,
+        )
 
     @application.api_route(
         "/v1/{path:path}",

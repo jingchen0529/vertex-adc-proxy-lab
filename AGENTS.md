@@ -9,7 +9,7 @@ High-signal repository facts and commands to avoid common mistakes.
 - **Run main API (Windows):** `uvicorn vertex_proxy.app:app --host 0.0.0.0 --port 10101`
 - **Image API:** `POST /v1/images/generations` (Gemini native generateContent adapter)
 - **Veo API:** `POST /v1/videos` and `GET /v1/videos/{operation_id}` (Veo uses us-central1)
-- **Model discovery:** `GET /v1/models` queries project Publisher Model Garden and returns supported chat/image/video models with `type`, `endpoint`, `location`, and request fields
+- **Model discovery:** `GET /v1/models` dynamically queries the configured Model Garden publishers and returns catalog entries with `type`, `endpoint`, `location`, `supported_actions`, and request fields
 
 ## Environment Prerequisites
 The application fails to start if either of these is missing or invalid:
@@ -20,7 +20,9 @@ The application fails to start if either of these is missing or invalid:
 - `VERTEX_PROXY_API_KEY`: If set, incoming requests must use `Authorization: Bearer <key>` or `X-API-Key` headers. Otherwise, a 401 is returned.
 - `VERTEX_AGENT_TOOL_MODE`: Tool dispatch mode (`best_effort` or `strict`).
 - `VERTEX_AGENT_MAX_ITERATIONS`: Max autonomous iteration count before `pause_turn` is triggered (default `5`).
-- `VERTEX_MODELS`: Comma-separated list returned by `/v1/models`.
+- `VERTEX_MODEL_GARDEN_PUBLISHERS`: Comma-separated Model Garden publishers to query, default `google`.
+- `VERTEX_MODEL_GARDEN_CACHE_SECONDS`: Catalog cache duration, default `30`; set `0` to query on every request.
+- `VERTEX_MODELS`: Legacy GUI compatibility field. It is not the dynamic Model Garden catalog.
 - `VERTEX_PROXY_LOG_MODE`: Logging mode configuration. Can be set to `full` (default, logs full request/response), `messages` (logs request messages only), `errors` (logs non-200 responses or `content_filter` errors), or `none` (logs no request/response).
 
 ## Architectural Mechanics

@@ -10,15 +10,6 @@ $ErrorActionPreference = 'Stop'
 $project = 'oceanic-abacus-514523-c0'
 $location = if ($Profile -eq 'Veo') { 'us-central1' } else { 'global' }
 $port = if ($Profile -eq 'Veo') { 10102 } else { 10101 }
-$chatModels = @(
-    'google/gemini-4-carbon',
-    'google/gemini-4-argon',
-    'google/gemini-4-hydrogen',
-    'google/gemini-3.8-flash',
-    'google/gemini-3.5-flash',
-    'google/gemini-3.5-flash-lite',
-    'google/gemini-3.1-flash-lite'
-)
 
 if ($env:OS -ne 'Windows_NT' -or -not $env:LOCALAPPDATA) {
     throw 'Run this script in Windows using the same Windows user that configured Google ADC.'
@@ -64,16 +55,17 @@ $env:VERTEX_LOCATION = $location
 $env:VERTEX_PROXY_API_KEY = $proxyKey
 $env:VERTEX_PROXY_LOG_MODE = 'errors'
 $env:VERTEX_ANTHROPIC_BACKEND = 'gemini'
-if ($Profile -eq 'Veo') {
-    Remove-Item Env:VERTEX_MODELS -ErrorAction SilentlyContinue
-} else {
-    $env:VERTEX_MODELS = $chatModels -join ','
+Remove-Item Env:VERTEX_MODELS -ErrorAction SilentlyContinue
+if (-not $env:VERTEX_MODEL_GARDEN_PUBLISHERS) {
+    $env:VERTEX_MODEL_GARDEN_PUBLISHERS = 'google'
+}
+if (-not $env:VERTEX_ANTHROPIC_GEMINI_MODEL) {
     $env:VERTEX_ANTHROPIC_GEMINI_MODEL = 'google/gemini-4-carbon'
 }
 
 Write-Host "Profile: $Profile | Project: $project | Location: $location"
 Write-Host "Base URL: http://127.0.0.1:$port/v1"
-Write-Host 'Routes: /v1/models, /v1/images/generations, /v1/videos'
+Write-Host 'Routes: /v1/models, /v1/chat/completions, /v1/images/generations, /v1/videos, /v1/model-garden/{model}'
 Write-Host 'Proxy API key is stored with Windows DPAPI. To print it, use -ShowKey.'
 & $python -m uvicorn vertex_proxy.app:app --host 0.0.0.0 --port $port
 if ($LASTEXITCODE -ne 0) { throw "Uvicorn failed with exit code $LASTEXITCODE." }

@@ -43,6 +43,16 @@ def test_settings_and_global_host() -> None:
     assert settings.upstream_host == "aiplatform.googleapis.com"
     assert settings.models == ("google/gemini-2.5-flash", "google/gemini-2.5-pro")
 
+    dynamic_settings = Settings.from_env(
+        {
+            "GOOGLE_CLOUD_PROJECT": "sample-project",
+            "VERTEX_LOCATION": "global",
+            "VERTEX_MODEL_GARDEN_PUBLISHERS": "google, anthropic, google",
+        }
+    )
+    assert dynamic_settings.model_garden_publishers == ("google", "anthropic")
+    assert dynamic_settings.model_garden_cache_seconds == 30.0
+
     multi_region = Settings(project="sample-project", location="us")
     assert multi_region.upstream_host == "aiplatform.us.rep.googleapis.com"
 
@@ -472,17 +482,132 @@ def test_list_models_discovers_project_chat_image_and_video_models() -> None:
         assert res.status_code == 200
         data = res.json()["data"]
         discovered = {item["id"]: item for item in data}
-        assert set(discovered) == {"gemini-2.5-flash", "gemini-nano-banana-2.1", "veo-3.1-generate-001"}
+        assert set(discovered) == {
+            "gemini-2.5-flash",
+            "gemini-nano-banana-2.1",
+            "veo-3.1-generate-001",
+            "gemini-embedding-001",
+        }
         assert discovered["gemini-2.5-flash"]["type"] == "chat"
         assert discovered["gemini-nano-banana-2.1"]["type"] == "image"
         assert discovered["veo-3.1-generate-001"]["type"] == "video"
         assert discovered["gemini-nano-banana-2.1"]["endpoint"] == "/v1/images/generations"
         assert discovered["veo-3.1-generate-001"]["endpoint"] == "/v1/videos"
         assert "claude-2.5-flash" not in discovered
-        assert "gemini-embedding-001" not in discovered
+        assert discovered["gemini-embedding-001"]["type"] == "embedding"
+        assert discovered["gemini-embedding-001"]["adapter"] == "native"
         assert "gemini-4-carbon" not in discovered
         assert client.get("/v1/models/claude-2.5-flash").status_code == 404
         assert client.get("/v1/models/unknown-model").status_code == 404
+
+
+def test_model_garden_discovers_new_models_and_routes_native_actions() -> None:
+    credentials = FakeCredentials()
+    seen: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith("/publishers/google/models"):
+            return httpx.Response(200, json={
+                "publisherModels": [
+                    {
+                        "name": "publishers/google/models/future-text-model",
+                        "supportedActions": {"generateContent": {"resourceTitle": "Chat"}},
+                    },
+                    {
+                        "name": "publishers/google/models/future-image-model",
+                        "supportedActions": ["predict"],
+                    },
+                    {
+                        "name": "publishers/google/models/future-embedding-model",
+                        "supportedActions": ["predict"],
+                    },
+                ],
+            })
+        assert request.url.path.endswith("/publishers/google/models/future-image-model:predict")
+        assert json.loads(request.content) == {"instances": [{"prompt": "hello"}]}
+        return httpx.Response(200, json={"predictions": [{"ok": True}]})
+
+    app = create_app(
+        Settings(project="sample-project", location="global", proxy_api_key="".join(["local", "-secret"])),
+        credentials=credentials,
+        upstream_transport=httpx.MockTransport(handler),
+    )
+    with TestClient(app) as client:
+        headers = {"Authorization": "Bearer local-secret"}
+        response = client.get("/v1/models", headers=headers)
+        image_detail = client.get("/v1/models/future-image-model", headers=headers)
+        native = client.post(
+            "/v1/model-garden/future-image-model",
+            headers=headers,
+            json={"action": "predict", "request": {"instances": [{"prompt": "hello"}]}},
+        )
+        invalid_action = client.post(
+            "/v1/model-garden/future-image-model",
+            headers=headers,
+            json={"action": "rawPredict", "request": {}},
+        )
+
+    assert response.status_code == 200
+    discovered = {item["id"]: item for item in response.json()["data"]}
+    assert set(discovered) == {"future-text-model", "future-image-model", "future-embedding-model"}
+    assert discovered["future-text-model"]["type"] == "chat"
+    assert discovered["future-image-model"]["type"] == "image"
+    assert discovered["future-embedding-model"]["type"] == "embedding"
+    assert discovered["future-image-model"]["endpoint"] == "/v1/model-garden/google/future-image-model"
+    assert discovered["future-image-model"]["supported_actions"] == ["predict"]
+    assert image_detail.status_code == 200
+    assert image_detail.json()["id"] == "future-image-model"
+    assert native.status_code == 200
+    assert native.json() == {"predictions": [{"ok": True}]}
+    assert invalid_action.status_code == 400
+    assert len(seen) == 3
+
+
+def test_model_garden_can_query_additional_publishers() -> None:
+    credentials = FakeCredentials()
+    seen: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if "/publishers/anthropic/models" in request.url.path:
+            if request.url.path.endswith("/models"):
+                return httpx.Response(200, json={
+                    "publisherModels": [{
+                        "name": "publishers/anthropic/models/claude-future",
+                        "supportedActions": ["rawPredict"],
+                    }]
+                })
+            assert request.url.path.endswith("/publishers/anthropic/models/claude-future:rawPredict")
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(200, json={"publisherModels": []})
+
+    app = create_app(
+        Settings(
+            project="sample-project",
+            location="global",
+            proxy_api_key="".join(["local", "-secret"]),
+            model_garden_publishers=("google", "anthropic"),
+        ),
+        credentials=credentials,
+        upstream_transport=httpx.MockTransport(handler),
+    )
+    with TestClient(app) as client:
+        headers = {"Authorization": "Bearer local-secret"}
+        response = client.get("/v1/models", headers=headers)
+        native = client.post(
+            "/v1/model-garden/anthropic/claude-future",
+            headers=headers,
+            json={"action": "rawPredict", "request": {"instances": [{"prompt": "hello"}]}},
+        )
+
+    assert response.status_code == 200
+    discovered = {item["id"]: item for item in response.json()["data"]}
+    assert discovered["anthropic/claude-future"]["publisher"] == "anthropic"
+    assert discovered["anthropic/claude-future"]["adapter"] == "native"
+    assert native.status_code == 200
+    assert native.json() == {"ok": True}
+    assert len(seen) == 5
 
 
 def test_image_generation_adapts_gemini_inline_image_to_openai_shape() -> None:

@@ -793,6 +793,8 @@ def test_video_creation_and_polling_use_veo_long_running_operations() -> None:
     assert str(seen[0].url).startswith("https://us-central1-aiplatform.googleapis.com/")
     assert seen[0].url.path.endswith("/models/veo-3.1-generate-001:predictLongRunning")
     assert json.loads(seen[0].content)["instances"][0]["prompt"] == "A sunrise over Nairobi"
+    assert seen[1].method == "POST"
+    assert seen[1].url.path.endswith("/models/veo-3.1-generate-001:fetchPredictOperation")
 
 
 def test_video_creation_rejects_non_veo_model_and_requires_key() -> None:
@@ -838,6 +840,24 @@ def test_video_polling_returns_processing_and_upstream_failure() -> None:
     assert failed.json()["status"] == "failed"
     assert failed.json()["error"]["message"] == "generation failed"
     assert malformed.status_code == 400
+
+
+def test_video_polling_preserves_non_json_upstream_error() -> None:
+    operation = "projects/sample-project/locations/us-central1/publishers/google/models/veo-3.1-generate-001/operations/op-400"
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, text="invalid operationName")
+
+    app = create_app(
+        Settings(project="sample-project", location="global", proxy_api_key="".join(["local", "-secret"])),
+        credentials=FakeCredentials(),
+        upstream_transport=httpx.MockTransport(handler),
+    )
+    with TestClient(app) as client:
+        response = client.get(f"/v1/videos/{operation}", headers={"Authorization": "Bearer local-secret"})
+
+    assert response.status_code == 400
+    assert response.json()["error"]["message"] == "invalid operationName"
 
 
 def test_video_polling_maps_google_generated_video_base64_response() -> None:

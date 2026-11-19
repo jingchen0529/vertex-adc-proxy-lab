@@ -984,6 +984,7 @@ def create_app(
         json_response_adapter: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         preprocess_openai_model: bool = False,
         forward_query: bool = True,
+        upstream_method: str | None = None,
     ):
         req_id = secrets.token_hex(4)
         config: Settings = request.app.state.settings
@@ -1073,12 +1074,13 @@ def create_app(
         upstream_headers = _request_headers(request)
         if prepare is not None:
             upstream_headers["content-type"] = "application/json"
+        method = upstream_method or request.method
 
         try:
             token = await token_provider.token()
             upstream_headers["authorization"] = f"Bearer {token}"
             upstream_request = client.build_request(
-                request.method,
+                method,
                 upstream_url,
                 params=request.query_params.multi_items() if forward_query else None,
                 headers=upstream_headers,
@@ -1089,7 +1091,7 @@ def create_app(
                 await response.aclose()
                 token = await token_provider.token(force_refresh=True)
                 upstream_request = client.build_request(
-                    request.method,
+                    method,
                     upstream_url,
                     params=request.query_params.multi_items() if forward_query else None,
                     headers={**upstream_headers, "authorization": f"Bearer {token}"},
@@ -1124,7 +1126,28 @@ def create_app(
             try:
                 raw_response = await response.aread()
                 if response.status_code >= 400:
-                    error_body = json.loads(raw_response)
+                    try:
+                        parsed_error = json.loads(raw_response)
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        parsed_error = None
+                    if isinstance(parsed_error, dict):
+                        error_body = parsed_error
+                    else:
+                        raw_message = raw_response.decode("utf-8", errors="replace").strip()
+                        error_body = {
+                            "error": {
+                                "message": raw_message or f"Vertex returned HTTP {response.status_code}",
+                                "type": "upstream_error",
+                            }
+                        }
+                    _log_response(
+                        req_id,
+                        response.status_code,
+                        json.dumps(error_body, ensure_ascii=False),
+                        log_mode,
+                        _response_headers(response),
+                        req_info=(request, req_body_str),
+                    )
                     return JSONResponse(status_code=response.status_code, content=error_body)
                 payload = json.loads(raw_response)
                 adapted = json_response_adapter(payload)
@@ -1500,7 +1523,13 @@ def create_app(
                 ],
             }
 
-        return await proxy(request, prepare=prepare, json_response_adapter=adapt_video_operation, forward_query=False)
+        return await proxy(
+            request,
+            prepare=prepare,
+            json_response_adapter=adapt_video_operation,
+            forward_query=False,
+            upstream_method="POST",
+        )
 
     @application.post("/v1/model-garden/{model_id:path}")
     async def model_garden_proxy(request: Request, model_id: str):
